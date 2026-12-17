@@ -17,17 +17,19 @@ var (
 )
 
 type Server struct {
-	ID          string `json:"id"`
-	Region      string `json:"region"`
-	Plan        string `json:"plan"`
-	PublicIP    string `json:"public_ip"`
-	Status      string `json:"status"`
-	Progress    string `json:"progress"`
-	Error       string `json:"error"`
-	CreatedAt   int64  `json:"created_at"`
-	ExpiresAt   *int64 `json:"expires_at"`
-	Overdue     bool   `json:"overdue"`
-	CleanupRisk bool   `json:"cleanup_risk"`
+	ID            string `json:"id"`
+	Region        string `json:"region"`
+	Plan          string `json:"plan"`
+	PublicIP      string `json:"public_ip"`
+	Status        string `json:"status"`
+	Progress      string `json:"progress"`
+	Error         string `json:"error"`
+	CreatedAt     int64  `json:"created_at"`
+	ExpiresAt     *int64 `json:"expires_at"`
+	Overdue       bool   `json:"overdue"`
+	CleanupFailed bool   `json:"cleanup_failed"`
+	RetryAt       *int64 `json:"retry_at"`
+	CleanupRisk   bool   `json:"cleanup_risk"`
 }
 
 type Job struct {
@@ -59,6 +61,8 @@ func Open(path string, now func() time.Time, maxTTL int64) (*Store, error) {
  created_at INTEGER NOT NULL, expires_at INTEGER,
  cleanup INTEGER NOT NULL DEFAULT 0
  );
+ CREATE INDEX IF NOT EXISTS expiring_servers ON servers(expires_at)
+ WHERE expires_at IS NOT NULL AND status!='destroyed' AND cleanup=0;
  CREATE TABLE IF NOT EXISTS jobs(
  id INTEGER PRIMARY KEY AUTOINCREMENT, server_id TEXT NOT NULL REFERENCES servers(id),
  kind TEXT NOT NULL CHECK(kind IN ('provision','destroy')),
@@ -74,7 +78,12 @@ func Open(path string, now func() time.Time, maxTTL int64) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db, now, maxTTL}, nil
+	s := &Store{db, now, maxTTL}
+	if err = s.upgrade(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -94,7 +103,8 @@ func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
 }
 
 func (s *Store) List(ctx context.Context, id string) ([]Server, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,region,plan,public_ip,status,progress,error,created_at,expires_at,cleanup
+	rows, err := s.db.QueryContext(ctx, `SELECT id,region,plan,public_ip,status,progress,error,created_at,expires_at,cleanup,
+ (SELECT NULLIF(retry_at,0) FROM jobs WHERE server_id=servers.id AND kind='destroy' AND status='queued')
  FROM servers WHERE ?='' OR id=? ORDER BY created_at DESC,id`, id, id)
 	if err != nil {
 		return nil, err
@@ -105,10 +115,11 @@ func (s *Store) List(ctx context.Context, id string) ([]Server, error) {
 	for rows.Next() {
 		var r Server
 		var cleanup bool
-		if err = rows.Scan(&r.ID, &r.Region, &r.Plan, &r.PublicIP, &r.Status, &r.Progress, &r.Error, &r.CreatedAt, &r.ExpiresAt, &cleanup); err != nil {
+		if err = rows.Scan(&r.ID, &r.Region, &r.Plan, &r.PublicIP, &r.Status, &r.Progress, &r.Error, &r.CreatedAt, &r.ExpiresAt, &cleanup, &r.RetryAt); err != nil {
 			return nil, err
 		}
 		r.Overdue = r.Status != "destroyed" && r.ExpiresAt != nil && *r.ExpiresAt <= now
+		r.CleanupFailed = cleanup && r.Status == "error"
 		r.CleanupRisk = cleanup || r.Overdue
 		out = append(out, r)
 	}

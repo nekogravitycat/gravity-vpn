@@ -88,7 +88,7 @@ type deployment struct {
 	Port    uint16 `json:"port"`
 }
 
-func (r *Runner) apply(ctx context.Context, dir, id string, cfg deployment) (wireguard.Guest, error) {
+func (r *Runner) apply(ctx context.Context, dir, id string, cfg deployment, check func(string) error) (wireguard.Guest, error) {
 	var err error
 	workspace := filepath.Join(dir, "tofu")
 	if err = os.CopyFS(workspace, assets.Files); err != nil {
@@ -105,7 +105,13 @@ func (r *Runner) apply(ctx context.Context, dir, id string, cfg deployment) (wir
 	if err != nil {
 		return wireguard.Guest{}, err
 	}
+	if err = check("Creating Vultr resources"); err != nil {
+		return wireguard.Guest{}, err
+	}
 	if _, err = r.run(ctx, dir, cloud, "apply", "-auto-approve", "-input=false", "-parallelism=1"); err != nil {
+		return wireguard.Guest{}, err
+	}
+	if err = check("Checking resource ownership"); err != nil {
 		return wireguard.Guest{}, err
 	}
 	out, err := r.run(ctx, dir, "", "output", "-json", "guest")
@@ -131,11 +137,28 @@ func (r *Runner) apply(ctx context.Context, dir, id string, cfg deployment) (wir
 	return wireguard.Guest{Server: id, Instance: want.Instance, IP: want.IP, Port: r.port, Dir: dir}, nil
 }
 
-// Provision is the worker entry point. Rollback has its own deadline, including
-// when the caller canceled setup. An existing directory is never re-applied.
+// Provision is the standalone integration entry point. The worker uses
+// Deploy instead so it can durably queue rollback before attempting it.
 func (r *Runner) Provision(ctx context.Context, id, region, plan string) (wireguard.Guest, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
+	guest, err := r.deploy(ctx, id, region, plan, func(string) error { return nil })
+	if err != nil && guest.Dir != "" {
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+		defer stop()
+		if e := r.Destroy(cleanup, id); e != nil {
+			return wireguard.Guest{}, errors.Join(err, uncertain)
+		}
+	}
+	return guest, err
+}
+
+func (r *Runner) Deploy(ctx context.Context, id, region, plan string, check func(string) error) (string, error) {
+	guest, err := r.deploy(ctx, id, region, plan, check)
+	return guest.IP, err
+}
+
+func (r *Runner) deploy(ctx context.Context, id, region, plan string, check func(string) error) (wireguard.Guest, error) {
 	if !validID.MatchString(id) {
 		return wireguard.Guest{}, vultr.ErrOwnership
 	}
@@ -152,19 +175,40 @@ func (r *Runner) Provision(ctx context.Context, id, region, plan string) (wiregu
 	if err = os.Mkdir(dir, 0700); err != nil {
 		return wireguard.Guest{}, err
 	}
-	guest, err := r.apply(ctx, dir, id, cfg)
-	if err == nil {
-		err = guest.Configure(ctx)
+	if err = check("Initializing OpenTofu"); err != nil {
+		return wireguard.Guest{Dir: dir}, err
 	}
+	guest, err := r.apply(ctx, dir, id, cfg, check)
 	if err != nil {
-		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
-		defer stop()
-		if e := r.Destroy(cleanup, id); e != nil {
-			return wireguard.Guest{}, errors.Join(err, uncertain)
-		}
-		return wireguard.Guest{}, err
+		return wireguard.Guest{Dir: dir}, err
 	}
-	return guest, nil
+	if err = check("Verifying SSH and cloud-init"); err != nil {
+		return guest, err
+	}
+	// Only SSH can be canceled immediately. Let OpenTofu finish writing state.
+	sshCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sshCtx.Done():
+				return
+			case <-ticker.C:
+				if check("") != nil {
+					stop()
+					return
+				}
+			}
+		}
+	}()
+	err = guest.ConfigureChecked(sshCtx, check)
+	stop()
+	<-done
+	return guest, err
 }
 
 func (r *Runner) Destroy(ctx context.Context, id string) error {

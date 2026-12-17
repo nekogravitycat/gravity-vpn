@@ -1,18 +1,25 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/nekogravitycat/gravity-vpn/internal/api"
+	"github.com/nekogravitycat/gravity-vpn/internal/infra"
+	"github.com/nekogravitycat/gravity-vpn/internal/scheduler"
 	"github.com/nekogravitycat/gravity-vpn/internal/server"
 	"github.com/nekogravitycat/gravity-vpn/internal/store"
 	"github.com/nekogravitycat/gravity-vpn/internal/vultr"
@@ -63,6 +70,18 @@ func main() {
 	if os.MkdirAll(dir, 0700) != nil {
 		log.Fatal("Cannot create data directory")
 	}
+	runner, err := infra.New(dir, key)
+	if err != nil {
+		log.Fatal("Check MANAGER_IPV4 and WIREGUARD_PORT")
+	}
+	if _, err = exec.LookPath("tofu"); err != nil {
+		log.Fatal("OpenTofu is required")
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "manager.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		log.Fatal("Cannot obtain exclusive manager lock")
+	}
+	defer lock.Close()
 	db, err := store.Open(filepath.Join(dir, "manager.db"), time.Now, maxTTL)
 	if err != nil {
 		log.Fatal("Cannot initialize database")
@@ -75,8 +94,39 @@ func main() {
 		ReadTimeout: 10 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: time.Minute,
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
+	listener, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		log.Fatal("Cannot bind HTTP listener")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err = db.Recover(ctx); err != nil {
+		log.Fatal("Queue recovery failed")
+	}
 	log.Print("Starting Gravity VPN")
-	if srv.ListenAndServe() != nil {
-		log.Fatal("HTTP server stopped")
+	worker := server.Worker{Store: db, Infra: runner}
+	done := make(chan error, 3)
+	go func() { done <- worker.Run(ctx) }()
+	go func() { done <- scheduler.Run(ctx, db) }()
+	go func() { done <- srv.Serve(listener) }()
+	failed := false
+	remaining := 3
+	select {
+	case <-ctx.Done():
+	case <-done:
+		remaining--
+		failed = ctx.Err() == nil
+		stop()
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if srv.Shutdown(shutdown) != nil {
+		srv.Close()
+	}
+	for range remaining {
+		<-done
+	}
+	if failed {
+		log.Fatal("A manager component stopped unexpectedly")
 	}
 }

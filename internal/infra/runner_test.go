@@ -7,7 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nekogravitycat/gravity-vpn/internal/server"
+	"github.com/nekogravitycat/gravity-vpn/internal/store"
 	"github.com/nekogravitycat/gravity-vpn/internal/vultr"
 )
 
@@ -138,5 +141,93 @@ esac
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatal("workspace retained after confirmation")
+	}
+}
+
+type recoveryInventory struct {
+	testInventory
+	blocked bool
+}
+
+func (f *recoveryInventory) Owned(_ context.Context, label string, want vultr.Resources) (vultr.Resources, error) {
+	if f.blocked || label != "gravity-a" || want.Instance != "vm" || want.Firewall != "g" {
+		return vultr.Resources{}, vultr.ErrOwnership
+	}
+	return want, nil
+}
+
+func TestInterruptedApplyReconcilesBeforeDestroy(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	dir := filepath.Join(root, "servers", "a", "tofu")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const partial = `{"version":4,"resources":[
+ {"module":"module.vpn","mode":"managed","type":"vultr_instance","name":"vpn","instances":[{"attributes":{"id":"vm","label":"gravity-a","firewall_group_id":"g"}}]},
+ {"module":"module.vpn","mode":"managed","type":"vultr_firewall_group","name":"vpn","instances":[{"attributes":{"id":"g","description":"gravity-a"}}]}]}`
+	path := filepath.Join(dir, "terraform.tfstate")
+	if err := os.WriteFile(path, []byte(partial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	const fake = `#!/bin/sh
+echo "$1" >>../../../actions
+[ "$1" = destroy ] || exit 1
+echo '{"version":4,"resources":[]}' >terraform.tfstate
+`
+	if err := os.WriteFile(filepath.Join(bin, "tofu"), []byte(fake), 0700); err != nil {
+		t.Fatal(err)
+	}
+	fixture := &recoveryInventory{blocked: true}
+	r := &Runner{root: root, catalog: fixture}
+	open := func() *store.Store {
+		db, err := store.Open(filepath.Join(root, "manager.db"), time.Now, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Recover(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	if _, err := db.Mutate(ctx, store.Request{Key: "a", Fingerprint: "a"}, store.Result{ID: "a"}, "nrt", "small"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	db = open()
+	w := server.Worker{Store: db, Infra: r}
+	if err := w.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "actions")); !os.IsNotExist(err) {
+		t.Fatal("unverified OpenTofu operation")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != partial {
+		t.Fatal("lost state")
+	}
+	rows, err := db.List(ctx, "a")
+	if err != nil || !rows[0].CleanupFailed || !rows[0].CleanupRisk {
+		t.Fatal(rows, err)
+	}
+	db.Close()
+	fixture.blocked = false
+	db = open()
+	defer db.Close()
+	w.Store = db
+	if err = db.Destroy(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(root, "actions"))
+	if err != nil || string(b) != "destroy\n" || !fixture.checked {
+		t.Fatal("recovery did not confirm a single destroy")
 	}
 }

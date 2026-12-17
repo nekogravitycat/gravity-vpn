@@ -294,6 +294,10 @@ func (g Guest) login(ctx context.Context) (*session, error) {
 }
 
 func (g Guest) Configure(ctx context.Context) error {
+	return g.ConfigureChecked(ctx, func(string) error { return nil })
+}
+
+func (g Guest) ConfigureChecked(ctx context.Context, check func(string) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	client, err := g.login(ctx)
@@ -301,6 +305,9 @@ func (g Guest) Configure(ctx context.Context) error {
 		return err
 	}
 	defer client.close()
+	if err = check("Configuring WireGuard"); err != nil {
+		return err
+	}
 	private, peer, err := clientKeys(g.Dir)
 	if err != nil {
 		return err
@@ -308,6 +315,9 @@ func (g Guest) Configure(ctx context.Context) error {
 	server, err := client.run(fmt.Sprintf("sh -s -- '%s' %d", peer, g.Port), scripts.Configure)
 	if err != nil {
 		return errors.New("WireGuard checks failed")
+	}
+	if err = check("Saving profile"); err != nil {
+		return err
 	}
 	return g.profile(private, server)
 }
