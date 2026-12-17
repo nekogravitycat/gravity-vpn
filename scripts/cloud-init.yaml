@@ -1,0 +1,21 @@
+#cloud-config
+disable_root: false
+ssh_pwauth: false
+packages: [wireguard, nftables]
+write_files:
+  - path: /root/gravity-bootstrap.py
+    permissions: '0600'
+    content: |
+      import base64, hashlib, hmac, pathlib, os
+      os.umask(0o077)
+      path = pathlib.Path
+      secret = base64.b64decode("{{.Secret}}", validate=True)
+      blob = base64.b64decode(path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()[1], validate=True)
+      tag = hmac.new(secret, b"gravity-v1:" + blob, hashlib.sha256).hexdigest()
+      path("/root/.ssh").mkdir(mode=0o700, exist_ok=True)
+      with path("/root/.ssh/authorized_keys").open("a") as keys:
+          keys.write("\nrestrict {{.Public}}\n")
+      path("/etc/ssh/sshd_config.d/00-gravity.conf").write_text("VersionAddendum gravity1-" + tag + "\n")
+      path(__file__).unlink()
+runcmd:
+  - [sh, -ec, 'python3 /root/gravity-bootstrap.py && /usr/sbin/sshd -t && systemctl restart ssh']

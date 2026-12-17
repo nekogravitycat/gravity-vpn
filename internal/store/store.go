@@ -215,3 +215,37 @@ func (s *Store) Mutate(ctx context.Context, key Request, input Result, region, p
 	})
 	return result, err
 }
+
+// Profile serializes eligibility checks and the short local file read with
+// deletion and TTL changes. Never hold a transaction across network writes.
+func (s *Store) Profile(ctx context.Context, id string, load func() ([]byte, error)) ([]byte, error) {
+	var data []byte
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		var ready bool
+		var expiry *int64
+		err := tx.QueryRow(`SELECT status='ready' AND cleanup=0 AND
+ NOT EXISTS(SELECT 1 FROM jobs WHERE server_id=servers.id AND kind='destroy'),expires_at
+ FROM servers WHERE id=?`, id).Scan(&ready, &expiry)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if !ready || (expiry != nil && *expiry <= s.Now()) {
+			return ErrConflict
+		}
+		data, err = load()
+		if err != nil {
+			return err
+		}
+		if expiry != nil && *expiry <= s.Now() {
+			return ErrConflict
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}

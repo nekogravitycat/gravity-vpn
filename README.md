@@ -1,8 +1,8 @@
 # Gravity VPN
 
-A single-administrator Go service for queuing on-demand VPN servers. This build covers issues #2–#5. It serves an English status page, queries the Vultr catalog and persists server requests in SQLite.
+A single-administrator Go service for queuing on-demand VPN servers. This build covers issues #2–#8. It serves an English status page, queries the Vultr catalog and persists server requests in SQLite. Provisioning, trusted SSH and WireGuard setup are available as Go operations.
 
-**No worker or expiry scheduler runs in this build.** A 202 response means the job is durable. No VPS is created or deleted, and no WireGuard profile is available. Use a disposable data directory for experiments so that future workers do not pick up test requests.
+**No worker or expiry scheduler runs in this build.** A 202 response means the job is durable. The HTTP queue does not yet invoke the infrastructure operations. The profile endpoint requires a ready server with a generated profile. Use a disposable data directory for experiments so that future workers do not pick up test requests.
 
 ## Run locally
 
@@ -35,6 +35,7 @@ All times are UTC Unix seconds. GET responses include `server_time`. Errors use 
 | POST /api/servers | 202 with id and expires_at |
 | GET /api/servers | 200 with a servers array |
 | GET /api/servers/{id} | 200 with a server object |
+| GET /api/servers/{id}/profile | 200 with a non-cacheable WireGuard .conf attachment for a ready, unexpired server |
 | PATCH /api/servers/{id}/ttl | 200 with id and expires_at |
 | DELETE /api/servers/{id} | 202 with id for cancellation, cleanup or retry |
 
@@ -115,3 +116,34 @@ LIVE_CATALOG=1 go test -count=1 -v ./internal/vultr -run TestLiveCatalog
 ```
 
 The default suite uses local fixtures and temporary databases. The optional smoke test uses public GET requests without a key. It does not verify account eligibility or deploy resources.
+
+## Provisioning and cleanup
+
+Install OpenTofu on PATH (tested with 1.13.11). The embedded module pins vultr/vultr 2.34.1 and includes its dependency lock file. Set `MANAGER_IPV4` to the manager's stable public egress IPv4 address without a prefix. Vultr allows SSH from that /32 and UDP on `WIREGUARD_PORT` (default 51820) from any IPv4 address. Ensure the manager can reach the Vultr API, the provider registry and TCP 22 on the guest.
+
+1. A caller validates the region and plan, then constructs `infra.New(dataDir, key)` from `internal/infra`. Call `Provision(ctx, id, region, plan)` once for a fresh server ID. Use a single serialized caller. The operation selects the highest explicitly listed Ubuntu 26.04.x LTS x64 release and creates an isolated directory under `DATA_DIR/servers/<id>/`.
+2. OpenTofu creates an instance, a firewall group and two rules. The runner verifies returned IDs and address against tagged Vultr inventory. It generates a fresh Ed25519 login key and a 32-byte bootstrap secret per deployment. Cloud-init receives the public key and the temporary secret. The guest generates its own host and WireGuard private keys.
+3. The guest publishes a temporary HMAC over the domain prefix and Ed25519 wire-format host key. Go checks the proof, verifies the SSH handshake and saves the server ID, instance ID and host key before removing the bootstrap file and SSH addendum. A second login checks the persisted pin and removal of the marker. After a restart, reconcile ownership before calling `Guest.Configure` with the original directory and verified instance identity. Missing trust material, changed keys or failed verification require rollback.
+4. Configuration validates the service, peer, firewall, forwarding, routing and NAT. The client uses 10.66.0.2, DNS 1.1.1.1 and both default routes. IPv4 is masqueraded. The IPv6 route sends IPv6 into the tunnel, where the server accepts only the peer's IPv4 source and drops IPv6 forwarding. Use a client that honors both routes. Verify DNS and IPv6 behavior externally before relying on this setup. The manager never imports a profile or changes local routes.
+5. A setup failure triggers bounded rollback. Call `Destroy(ctx, id)` for manual removal or retry. It checks ownership before destruction, checks for HTTP 404 on known instance and firewall IDs, then checks inventory for residual labels and tags. An uncertain result retains the workspace for investigation and retry. Never reapply a failed directory or remove its state to resolve a conflict. Billing may continue until cleanup succeeds.
+
+Only the verified guest and its manager should have access to provisioning data. Initial enrollment trusts the Vultr control plane and guest image. Protect API access, user-data, metadata, cloud-init caches, process environments and the complete data directory including state and backups. The per-server directory is mode 0700 and key material and profiles are mode 0600. Removing the SSH addendum and manager bootstrap file leaves copies in user-data, caches and OpenTofu state. Do not enable provider debug logs, publish plan files or copy sensitive files into the static site. WireGuard private keys stay outside OpenTofu.
+
+Download using `GET /api/servers/{id}/profile` through Access. A non-ready, expired or cleanup-pending server returns 409. An unknown ID returns 404. Import the downloaded file into an external WireGuard client and store it as a private key.
+
+### Optional billable integration test
+
+This test requires a controlled Vultr account, capacity in Tokyo and an approved budget for two vc2-1c-1gb instances. Set `VULTR_API_KEY_FILE` and `MANAGER_IPV4` first. Use a dedicated protected directory and let the test finish. An interrupted process can leave chargeable resources.
+
+```sh
+LIVE_DATA_DIR="$PWD/data/live" LIVE_DEPLOY=two-tokyo-instances \
+  go test -timeout 40m -count=1 -v ./internal/infra -run '^TestLiveDeployment$'
+```
+
+The test repeats setup over pinned SSH, destroys the first deployment, verifies the second still works and cleans up. Inspect any retained deployment directories and confirm removal with Vultr. This test does not initiate a VPN connection.
+
+### Verification on 2026-12-17
+
+Go 1.27.5, OpenTofu 1.13.11 and Vultr provider 2.34.1 passed the live Tokyo test with two vc2-1c-1gb deployments. Both completed first login, pin persistence, SSH addendum removal, pinned reconnection, repeated WireGuard setup and profile generation. After removal of the first deployment the second passed another pinned configuration run. Direct ID checks and inventory queries confirmed both instances and both firewall groups were removed. The test did not exercise external VPN traffic, the HTTP worker queue or TTL scheduling.
+
+The OpenTofu registry supplied checksums without provider signing keys. The darwin_arm64 and linux_amd64 ZIP checksums in the lock file matched the [upstream release checksums](https://github.com/vultr/terraform-provider-vultr/releases/download/v2.34.1/terraform-provider-vultr_2.34.1_SHA256SUMS).

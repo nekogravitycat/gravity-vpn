@@ -19,6 +19,7 @@ type Catalog interface {
 }
 
 type Service struct {
+	DataDir string
 	Store   *store.Store
 	Catalog Catalog
 }

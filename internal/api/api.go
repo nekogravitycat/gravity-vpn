@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/nekogravitycat/gravity-vpn/internal/server"
@@ -24,6 +26,7 @@ func New(service server.Service, origin string, assets http.Handler) http.Handle
 	mux.HandleFunc("GET /api/plans", h.plans)
 	mux.HandleFunc("GET /api/servers", h.list)
 	mux.HandleFunc("GET /api/servers/{id}", h.list)
+	mux.HandleFunc("GET /api/servers/{id}/profile", h.profile)
 	mux.HandleFunc("POST /api/servers", h.submit)
 	mux.HandleFunc("PATCH /api/servers/{id}/ttl", h.submit)
 	mux.HandleFunc("DELETE /api/servers/{id}", h.destroy)
@@ -175,4 +178,27 @@ func (h handler) submit(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusAccepted
 	}
 	respond(w, status, result)
+}
+
+func (h handler) profile(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	data, err := h.Store.Profile(r.Context(), id, func() ([]byte, error) {
+		if h.DataDir == "" || !filepath.IsLocal(id) || filepath.Base(id) != id {
+			return nil, store.ErrNotFound
+		}
+		root, err := os.OpenRoot(h.DataDir)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		return root.ReadFile(filepath.Join("servers", id, "profile.conf"))
+	})
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": "gravity-" + id + ".conf"}))
+	w.WriteHeader(http.StatusOK)
+	w.Write(data)
 }

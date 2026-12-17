@@ -36,7 +36,10 @@ type Plan struct {
 	Disk      int      `json:"disk"`
 }
 
-type image struct{ Name, Arch, Family string }
+type image struct {
+	Name, Arch, Family string
+	ID                 int
+}
 
 type Catalog struct {
 	base, key string

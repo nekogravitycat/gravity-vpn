@@ -68,7 +68,7 @@ func main() {
 		log.Fatal("Cannot initialize database")
 	}
 	defer db.Close()
-	service := server.Service{Store: db, Catalog: vultr.New(key)}
+	service := server.Service{DataDir: dir, Store: db, Catalog: vultr.New(key)}
 	srv := http.Server{
 		Addr:        env("LISTEN_ADDR", "127.0.0.1:8080"),
 		Handler:     api.New(service, origin, http.FileServerFS(web.Assets)),
