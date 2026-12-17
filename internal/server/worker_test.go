@@ -107,6 +107,7 @@ func TestSerialWorkerAndCancellation(t *testing.T) {
 					must(t, q.Store.Destroy(ctx, id))
 				case "expire":
 					q.now = 120
+					return check("Checking resource ownership")
 				case "failed":
 					return errors.New("secret provider data")
 				default:
@@ -127,7 +128,8 @@ func TestSerialWorkerAndCancellation(t *testing.T) {
 				q.step(t)
 				want = append(want, "destroy a")
 				final := q.get(t, "a")
-				if final.Status != "destroyed" || final.CleanupRisk || (action == "failed" && final.Error != "Deployment failed") {
+				if final.Status != "destroyed" || final.CleanupRisk || (action == "failed" && final.Error != "Deployment failed") ||
+					(action == "expire" && final.Error != "Expired during deployment") {
 					t.Fatal(final)
 				}
 			} else if q.get(t, "a").Status != "ready" {

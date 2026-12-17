@@ -49,6 +49,16 @@ table inet gravity {
 }
 RULES
 nft -c -f gravity.nft
+
+# Vultr's Ubuntu image enables ufw. Its iptables-nft chains drop WireGuard and
+# forwarded traffic whatever this table accepts, because every base chain on a
+# hook must accept a packet. The gravity table is the only host firewall. The
+# Vultr firewall group still restricts SSH to the manager.
+if command -v ufw >/dev/null 2>&1; then
+    ufw --force disable >/dev/null
+fi
+systemctl disable --now ufw.service >/dev/null 2>&1 || true
+
 mkdir -p /etc/systemd/system/wg-quick@wg0.service.d
 cat >/etc/systemd/system/wg-quick@wg0.service.d/firewall.conf <<'UNIT'
 [Service]
@@ -68,4 +78,9 @@ ip -4 route get 1.1.1.1 from 10.66.0.2 iif wg0 | grep -Fq "dev $wan"
 nft -n list chain inet gravity input | grep -q "udp dport $port accept"
 nft list chain inet gravity forward | grep -q 'ip saddr 10.66.0.2 accept'
 nft list chain inet gravity postrouting | grep -q 'masquerade'
+# No other table may drop or reject traffic, by policy or by rule.
+nft list ruleset | awk '
+    /^table / { other = ($2 " " $3 != "inet gravity") }
+    other && /(policy (drop|reject)|[[:space:]](drop|reject)([[:space:]]|$))/ { found = 1 }
+    END { exit found }'
 wg show wg0 public-key

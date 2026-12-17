@@ -38,6 +38,8 @@ shred -u vultr.key
 
 Docker Desktop maps file ownership itself, so a `0600` file owned by your user works there. Keep the key outside the repository and outside any backup that is not encrypted.
 
+The manager reads the key only at startup, and Compose does not recreate the container when only the secret's source path changes. After rotating the key, whether by replacing the file or pointing `VULTR_API_KEY_PATH` elsewhere, run `docker compose up -d --force-recreate`. Then check the mounted path with `docker inspect <container> --format '{{range .Mounts}}{{.Source}} {{end}}'`.
+
 ## 2. Configure and start
 
 Create a `.env` file next to `compose.yaml` with mode `0600`. `.env*` files are ignored by Git and excluded from the build context.

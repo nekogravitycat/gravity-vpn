@@ -72,6 +72,13 @@ func (w Worker) Step(ctx context.Context) error {
 		result = store.Update{Status: "error", Error: "Deployment failed"}
 		if errors.Is(deploy.Err(), context.DeadlineExceeded) {
 			result.Error = "Deployment timed out"
+		} else if errors.Is(err, store.ErrConflict) {
+			// A checkpoint stopped the deployment. Name the reason so that an
+			// expiry or cancellation does not read as a provider failure.
+			result.Error = "Canceled during deployment"
+			if rows, e := w.Store.List(ctx, s.ID); e == nil && rows[0].Overdue {
+				result.Error = "Expired during deployment"
+			}
 		}
 	}
 	return w.Store.Finish(ctx, job, result)
