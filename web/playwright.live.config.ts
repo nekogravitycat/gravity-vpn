@@ -1,7 +1,7 @@
 import { defineConfig } from "@playwright/test";
 
 // Billable end-to-end run against a running manager, for example the
-// Compose stack. See README "Optional billable UI test".
+// Compose stack. See docs/development.md "Billable tests".
 export default defineConfig({
   testDir: "./tests",
   testMatch: "**/*.live.ts",

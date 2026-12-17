@@ -2,16 +2,19 @@
 package infra
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	assets "github.com/nekogravitycat/gravity-vpn/infra"
@@ -53,17 +56,43 @@ func New(root, key string) (*Runner, error) {
 	return &Runner{absolute, key, ip.String(), uint16(port), vultr.New(key)}, nil
 }
 
+// tail keeps only the last bytes written, enough for OpenTofu's final error.
+type tail struct{ buf []byte }
+
+func (t *tail) Write(p []byte) (int, error) {
+	t.buf = append(t.buf, p...)
+	if extra := len(t.buf) - 4096; extra > 0 {
+		t.buf = t.buf[extra:]
+	}
+	return len(p), nil
+}
+
+// redact removes every credential the manager handed to OpenTofu.
+func redact(text string, secrets ...string) string {
+	for _, secret := range secrets {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[redacted]")
+		}
+	}
+	return strings.TrimSpace(text)
+}
+
 func (r *Runner) run(ctx context.Context, dir, secret, op string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "tofu", append([]string{op}, args...)...)
+	cmd := exec.CommandContext(ctx, "tofu", append([]string{op, "-no-color"}, args...)...)
 	cmd.Dir = filepath.Join(dir, "tofu")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "TF_IN_AUTOMATION=1", "CHECKPOINT_DISABLE=1"}
+	// The image points this at a read-only provider mirror, so init never downloads.
+	if config := os.Getenv("TF_CLI_CONFIG_FILE"); config != "" {
+		cmd.Env = append(cmd.Env, "TF_CLI_CONFIG_FILE="+config)
+	}
 	if op == "apply" || op == "destroy" {
 		cmd.Env = append(cmd.Env, "VULTR_API_KEY="+r.key)
 	}
 	if secret != "" {
 		cmd.Env = append(cmd.Env, "TF_VAR_user_data="+secret)
 	}
-	cmd.Stderr = io.Discard
+	stderr := &tail{}
+	cmd.Stderr = stderr
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = 30 * time.Second
 	var out []byte
@@ -74,6 +103,16 @@ func (r *Runner) run(ctx context.Context, dir, secret, op string, args ...string
 		err = cmd.Run()
 	}
 	if err != nil {
+		// The user data carries the bootstrap secret. OpenTofu masks it as a
+		// sensitive variable, but redact it, and each of its lines, regardless.
+		hidden := []string{r.key, secret}
+		for line := range strings.Lines(secret) {
+			if line = strings.TrimSpace(line); len(line) >= 20 {
+				hidden = append(hidden, line)
+			}
+		}
+		message := redact(string(bytes.ToValidUTF8(stderr.buf, nil)), hidden...)
+		slog.Error("OpenTofu failed", "server", filepath.Base(dir), "op", op, "err", err.Error(), "stderr", message)
 		return nil, errors.New("OpenTofu " + op + " failed")
 	}
 	return out, nil
@@ -120,14 +159,18 @@ func (r *Runner) apply(ctx context.Context, dir, id string, cfg deployment, chec
 	}
 	var want vultr.Resources
 	if json.Unmarshal(out, &want) != nil || want.Instance == "" || want.Firewall == "" {
+		slog.Error("Unexpected OpenTofu output", "server", id)
 		return wireguard.Guest{}, uncertain
 	}
 	ip, err := netip.ParseAddr(want.IP)
 	if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		slog.Error("Unusable instance address", "server", id, "ip", want.IP)
 		return wireguard.Guest{}, uncertain
 	}
 	actual, err := r.catalog.Owned(ctx, cfg.Label, want)
 	if err != nil || actual != want {
+		slog.Error("Ownership check failed after apply", "server", id, "err", fmt.Sprint(err),
+			"want", fmt.Sprintf("%+v", want), "found", fmt.Sprintf("%+v", actual))
 		return wireguard.Guest{}, uncertain
 	}
 	data, _ = json.Marshal(want)
@@ -217,20 +260,28 @@ func (r *Runner) Destroy(ctx context.Context, id string) error {
 	}
 	dir := filepath.Join(r.root, "servers", id)
 	label := "gravity-" + id
-	want, managed, err := state(dir, label)
-	if err != nil {
+	// Name the failing step: every one of them surfaces as the same public error.
+	failed := func(step string, err error) error {
+		slog.Error("Cleanup step failed", "server", id, "step", step, "err", err.Error())
 		return uncertain
 	}
+	want, managed, err := state(dir, label)
+	if err != nil {
+		return failed("read state", err)
+	}
 	if _, err = r.catalog.Owned(ctx, label, want); err != nil {
-		return uncertain
+		return failed("check ownership", err)
 	}
 	if managed {
 		if _, err = r.run(ctx, dir, "", "destroy", "-input=false", "-auto-approve", "-parallelism=1"); err != nil {
-			return uncertain
+			return failed("destroy", err)
 		}
 	}
 	if err = r.catalog.Absent(ctx, label, want); err != nil {
-		return uncertain
+		return failed("confirm absence", err)
 	}
-	return os.RemoveAll(dir)
+	if err = os.RemoveAll(dir); err != nil {
+		return failed("remove workspace", err)
+	}
+	return nil
 }

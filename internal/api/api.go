@@ -82,6 +82,8 @@ func fail(w http.ResponseWriter, err error) {
 		status, msg = 400, "Invalid request, selection, expiry or idempotency key"
 	case errors.Is(err, store.ErrConflict):
 		status, msg = 409, "Server state or idempotency key conflict"
+	case errors.Is(err, store.ErrLimit):
+		status, msg = 429, "Server limit reached"
 	case errors.Is(err, store.ErrNotFound):
 		status, msg = 404, "Not found"
 	case errors.Is(err, vultr.ErrUnavailable):

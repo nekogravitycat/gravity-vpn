@@ -162,6 +162,11 @@ async function submit() {
       emit("refresh");
       error.value =
         "The server or request changed. Check its status before trying again.";
+    } else if (e instanceof HTTPError && e.status === 429) {
+      pending = undefined;
+      ambiguous.value = false;
+      error.value =
+        "The server limit is reached. Delete a server, or wait for its cleanup to finish, before creating another.";
     } else if (e instanceof HTTPError && e.status === 400) {
       pending = undefined;
       ambiguous.value = false;

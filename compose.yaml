@@ -13,6 +13,7 @@ services:
       MANAGER_IPV4: ${MANAGER_IPV4:?Set the management IPv4 address}
       VULTR_API_KEY_FILE: /run/secrets/vultr_api_key
       MAX_TTL_SECONDS: ${MAX_TTL_SECONDS:-0}
+      MAX_SERVERS: ${MAX_SERVERS:-3}
       WIREGUARD_PORT: ${WIREGUARD_PORT:-51820}
     secrets: [vultr_api_key]
     # Loopback only. A host cloudflared connects to this port.

@@ -52,7 +52,7 @@ func (q *queue) restart(t *testing.T) {
 	if q.Store != nil {
 		must(t, q.Store.Close())
 	}
-	db, err := store.Open(q.path, func() time.Time { return time.Unix(q.now, 0) }, 0)
+	db, err := store.Open(q.path, func() time.Time { return time.Unix(q.now, 0) }, store.Limits{})
 	must(t, err)
 	q.Store = db
 	must(t, db.Recover(t.Context()))

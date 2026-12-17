@@ -12,7 +12,7 @@ import (
 
 func openTest(t *testing.T, path string) *Store {
 	t.Helper()
-	s, err := Open(path, func() time.Time { return time.Unix(100, 0) }, 0)
+	s, err := Open(path, func() time.Time { return time.Unix(100, 0) }, Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,4 +275,36 @@ func TestConcurrentDeadlineScanAndEdit(t *testing.T) {
 			t.Fatal(edit, j)
 		}
 	}
+}
+
+// Servers awaiting or failing cleanup may still bill, so they count toward
+// the limit until cleanup is confirmed. A refused request reserves no key.
+func TestServerLimit(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(filepath.Join(t.TempDir(), "manager.db"), func() time.Time { return time.Unix(100, 0) }, Limits{MaxServers: 2})
+	check(t, err)
+	t.Cleanup(func() { s.Close() })
+	create(t, s, "a")
+	create(t, s, "b")
+	if _, err = s.Mutate(ctx, Request{"c", "c"}, Result{ID: "c"}, "nrt", "small"); !errors.Is(err, ErrLimit) {
+		t.Fatal("limit not enforced", err)
+	}
+	expiry := int64(500)
+	_, err = s.Mutate(ctx, Request{"ttl", "ttl"}, Result{"a", &expiry}, "", "")
+	check(t, err)
+	check(t, s.Destroy(ctx, "a"))
+	if _, err = s.Mutate(ctx, Request{"c", "c"}, Result{ID: "c"}, "nrt", "small"); !errors.Is(err, ErrLimit) {
+		t.Fatal("server awaiting cleanup was not counted", err)
+	}
+	j := claim(t, s)
+	if j.ServerID != "a" || j.Kind != "destroy" {
+		t.Fatal("unexpected job", j)
+	}
+	check(t, s.Finish(ctx, j, Update{Status: "error", Error: CleanupFailure, RetryAt: 100}))
+	if _, err = s.Mutate(ctx, Request{"c", "c"}, Result{ID: "c"}, "nrt", "small"); !errors.Is(err, ErrLimit) {
+		t.Fatal("server with failed cleanup was not counted", err)
+	}
+	j = claim(t, s)
+	check(t, s.Finish(ctx, j, Update{Status: "destroyed", Progress: "Cleanup confirmed"}))
+	create(t, s, "c")
 }

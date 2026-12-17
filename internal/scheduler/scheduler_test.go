@@ -13,7 +13,7 @@ import (
 func TestDeadlineWithoutBrowser(t *testing.T) {
 	var clock atomic.Int64
 	clock.Store(100)
-	db, err := store.Open(":memory:", func() time.Time { return time.Unix(clock.Load(), 0) }, 0)
+	db, err := store.Open(":memory:", func() time.Time { return time.Unix(clock.Load(), 0) }, store.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}

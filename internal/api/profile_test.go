@@ -16,7 +16,7 @@ import (
 func TestProfileAccess(t *testing.T) {
 	ctx := t.Context()
 	now := int64(100)
-	db, err := store.Open(":memory:", func() time.Time { return time.Unix(now, 0) }, 0)
+	db, err := store.Open(":memory:", func() time.Time { return time.Unix(now, 0) }, store.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}

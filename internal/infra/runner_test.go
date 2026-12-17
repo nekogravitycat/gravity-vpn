@@ -1,8 +1,10 @@
 package infra
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,6 +67,7 @@ printf '%s' "$*" >args
 [ "$TF_VAR_user_data" = bootstrap-fixture ] && [ "$VULTR_API_KEY" = api-fixture ] && [ -z "$TF_LOG" ] && touch_marker=yes
 echo "$touch_marker" >marker
 echo "$TF_VAR_user_data $VULTR_API_KEY" >&2
+echo "Error: plan unavailable in region" >&2
 exit 1
 `
 	bin := t.TempDir()
@@ -72,10 +75,18 @@ exit 1
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
+	var logs bytes.Buffer
+	saved := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(saved)
 	out, err := r.run(t.Context(), dir, "bootstrap-fixture", "apply", "-input=false")
 	args, e := os.ReadFile(filepath.Join(dir, "tofu", "args"))
-	if err == nil || e != nil || strings.Contains(err.Error()+string(out)+string(args), "fixture") {
+	if err == nil || e != nil || strings.Contains(err.Error()+string(out)+string(args)+logs.String(), "fixture") {
 		t.Fatal("unsafe secret transport")
+	}
+	// The provider's own error must still reach the log for diagnosis.
+	if !strings.Contains(logs.String(), "plan unavailable in region") || !strings.Contains(logs.String(), "op=apply") {
+		t.Fatal("OpenTofu failure not logged", logs.String())
 	}
 	marker, e := os.ReadFile(filepath.Join(dir, "tofu", "marker"))
 	if e != nil || string(marker) != "yes\n" {
@@ -183,7 +194,7 @@ echo '{"version":4,"resources":[]}' >terraform.tfstate
 	fixture := &recoveryInventory{blocked: true}
 	r := &Runner{root: root, catalog: fixture}
 	open := func() *store.Store {
-		db, err := store.Open(filepath.Join(root, "manager.db"), time.Now, 0)
+		db, err := store.Open(filepath.Join(root, "manager.db"), time.Now, store.Limits{})
 		if err != nil {
 			t.Fatal(err)
 		}

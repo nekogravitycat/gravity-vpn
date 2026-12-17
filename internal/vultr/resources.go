@@ -49,12 +49,14 @@ type group struct {
 
 // Check both the unique deployment label and the state IDs. A conflicting
 // label, changed association or another instance using the group blocks cleanup.
+// Ownership must reflect the provider's current state, so these listings are
+// always fetched fresh and never served from the catalog cache.
 func (c *Catalog) Owned(ctx context.Context, label string, want Resources) (Resources, error) {
-	instances, err := pages[instance](ctx, c, "/instances", "instances")
+	instances, err := fetchPages[instance](ctx, c, "/instances", "instances")
 	if err != nil {
 		return Resources{}, err
 	}
-	groups, err := pages[group](ctx, c, "/firewalls", "firewall_groups")
+	groups, err := fetchPages[group](ctx, c, "/firewalls", "firewall_groups")
 	if err != nil {
 		return Resources{}, err
 	}

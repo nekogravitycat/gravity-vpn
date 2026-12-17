@@ -43,7 +43,7 @@ type fixture struct {
 
 func setup(t *testing.T) *fixture {
 	f := &fixture{now: 100, catalog: &catalog{plans: []vultr.Plan{{ID: "small"}}}}
-	db, err := store.Open(":memory:", func() time.Time { return time.Unix(f.now, 0) }, 100)
+	db, err := store.Open(":memory:", func() time.Time { return time.Unix(f.now, 0) }, store.Limits{MaxTTL: 100})
 	if err != nil {
 		t.Fatal(err)
 	}

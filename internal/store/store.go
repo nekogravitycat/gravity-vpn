@@ -12,6 +12,7 @@ import (
 
 var (
 	ErrConflict = errors.New("conflicting operation")
+	ErrLimit    = errors.New("server limit reached")
 	ErrExpiry   = errors.New("invalid expiry")
 	ErrNotFound = errors.New("server not found")
 )
@@ -42,10 +43,19 @@ type Job struct {
 type Store struct {
 	db     *sql.DB
 	now    func() time.Time
-	maxTTL int64
+	limits Limits
 }
 
-func Open(path string, now func() time.Time, maxTTL int64) (*Store, error) {
+// Limits bound what one request can cost. Zero disables a limit.
+type Limits struct {
+	// MaxTTL is the longest lifetime in seconds a request may set.
+	MaxTTL int64
+	// MaxServers caps servers that may still incur charges: every server
+	// not yet confirmed destroyed, including those awaiting cleanup.
+	MaxServers int
+}
+
+func Open(path string, now func() time.Time, limits Limits) (*Store, error) {
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, err
@@ -78,7 +88,7 @@ func Open(path string, now func() time.Time, maxTTL int64) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{db, now, maxTTL}
+	s := &Store{db, now, limits}
 	if err = s.upgrade(); err != nil {
 		db.Close()
 		return nil, err
@@ -167,7 +177,7 @@ func (s *Store) Replay(ctx context.Context, key Request) (Result, bool, error) {
 
 func (s *Store) ValidateExpiry(exp *int64, now int64) error {
 	// Limit timestamps to the four-digit calendar year range.
-	if exp != nil && (*exp <= now || *exp > 253402300799 || (s.maxTTL > 0 && *exp-now > s.maxTTL)) {
+	if exp != nil && (*exp <= now || *exp > 253402300799 || (s.limits.MaxTTL > 0 && *exp-now > s.limits.MaxTTL)) {
 		return ErrExpiry
 	}
 	return nil
@@ -191,6 +201,15 @@ func (s *Store) Mutate(ctx context.Context, key Request, input Result, region, p
 			return err
 		}
 		if region != "" {
+			if s.limits.MaxServers > 0 {
+				var active int
+				if err = tx.QueryRow("SELECT COUNT(*) FROM servers WHERE status!='destroyed'").Scan(&active); err != nil {
+					return err
+				}
+				if active >= s.limits.MaxServers {
+					return ErrLimit
+				}
+			}
 			_, err = tx.Exec(`INSERT INTO servers(id,region,plan,status,progress,created_at,expires_at)
  VALUES(?,?,?,'provisioning','Queued',?,?)`, input.ID, region, plan, now, input.ExpiresAt)
 			if err != nil {

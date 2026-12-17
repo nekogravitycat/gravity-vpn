@@ -4,7 +4,7 @@ This guide covers a single administrator running the manager with Docker Compose
 
 ## What runs where
 
-One container serves the Vue UI and the REST API on port 8080 from the same origin. It runs as uid 10001 with all capabilities dropped and `no-new-privileges`. It needs no Docker socket, privileged mode or `NET_ADMIN`. The image contains the manager binary and a pinned OpenTofu 1.13.11. OpenTofu downloads the pinned Vultr provider on each deployment, so the container needs outbound HTTPS to the Vultr API and the OpenTofu registry, and outbound TCP 22 to new servers.
+One container serves the Vue UI and the REST API on port 8080 from the same origin. It runs as uid 10001 with all capabilities dropped and `no-new-privileges`. It needs no Docker socket, privileged mode or `NET_ADMIN`. The image contains the manager binary and a pinned OpenTofu 1.13.11. The pinned Vultr provider is installed in the image, verified against the lock file at build time, and each deployment links to it, so OpenTofu never contacts the registry at runtime. The container needs outbound HTTPS to the Vultr API and outbound TCP 22 to new servers.
 
 The named volume `manager-data` is mounted at `/data`:
 
@@ -50,6 +50,7 @@ MANAGER_IPV4=203.0.113.10                 # host public egress IPv4
 VULTR_API_KEY_PATH=/etc/gravity-vpn/vultr_api_key
 # LOCAL_PORT=8080
 # MAX_TTL_SECONDS=0
+# MAX_SERVERS=3
 # WIREGUARD_PORT=51820
 # IMAGE=ghcr.io/nekogravitycat/gravity-vpn:main
 ```
@@ -152,6 +153,8 @@ Then sign in through the browser and confirm that the server list loads and that
 - Stopping or removing the container never destroys VPS instances. Destroy servers from the UI.
 - Run only one manager per volume. A second manager on a copy of the same data can destroy or replace servers the first one still tracks.
 - Upgrade with `git pull && docker compose pull && docker compose up -d`. To build from the checkout instead, run `docker compose up -d --build`. The volume carries over.
+- `MAX_SERVERS` caps servers that may still bill: every server not confirmed destroyed, including those awaiting or failing cleanup. Creating one more returns 429. Set a finite `MAX_TTL_SECONDS` too, so a forgotten server cannot run indefinitely.
+- `docker compose logs manager` records each deployment and cleanup attempt with its server ID. A failed cleanup names the step that failed (`read state`, `check ownership`, `destroy`, `confirm absence`, `remove workspace`), and a failed OpenTofu run includes the tail of its error output with credentials redacted.
 - A finite TTL starts cleanup. It does not stop billing at that exact second, and the UI warns while cleanup is pending or has failed.
 
 ## Backup

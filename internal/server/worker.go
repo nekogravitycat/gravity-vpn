@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/nekogravitycat/gravity-vpn/internal/store"
@@ -47,10 +48,14 @@ func (w Worker) Step(ctx context.Context) error {
 	if job.Kind == "destroy" {
 		cleanup, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
+		slog.Info("Cleanup started", "server", job.ServerID, "attempt", job.Attempts)
 		result := store.Update{Status: "destroyed", Progress: "Cleanup confirmed"}
 		if err = w.Infra.Destroy(cleanup, job.ServerID); err != nil {
 			delay := min(30<<min(job.Attempts-1, 5), 900)
+			slog.Warn("Cleanup failed", "server", job.ServerID, "attempt", job.Attempts, "retry_in_seconds", delay, "err", err.Error())
 			result = store.Update{Status: "error", Progress: "Cleanup failed. Retry scheduled", Error: store.CleanupFailure, RetryAt: w.Store.Now() + int64(delay)}
+		} else {
+			slog.Info("Cleanup confirmed", "server", job.ServerID, "attempt", job.Attempts)
 		}
 		return w.Store.Finish(ctx, job, result)
 	}
@@ -63,6 +68,7 @@ func (w Worker) Step(ctx context.Context) error {
 		return err
 	}
 	s := rows[0]
+	slog.Info("Deployment started", "server", s.ID, "region", s.Region, "plan", s.Plan)
 	var ip string
 	if err = check("Preparing deployment"); err == nil {
 		ip, err = w.Infra.Deploy(deploy, s.ID, s.Region, s.Plan, check)
@@ -80,6 +86,9 @@ func (w Worker) Step(ctx context.Context) error {
 				result.Error = "Expired during deployment"
 			}
 		}
+		slog.Warn("Deployment failed", "server", s.ID, "reason", result.Error, "err", errors.Join(err, deploy.Err()).Error())
+	} else {
+		slog.Info("Deployment ready", "server", s.ID)
 	}
 	return w.Store.Finish(ctx, job, result)
 }

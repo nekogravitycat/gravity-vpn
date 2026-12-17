@@ -66,6 +66,10 @@ func main() {
 	if err != nil || maxTTL < 0 {
 		log.Fatal("Invalid MAX_TTL_SECONDS")
 	}
+	maxServers, err := strconv.Atoi(env("MAX_SERVERS", "3"))
+	if err != nil || maxServers < 0 {
+		log.Fatal("Invalid MAX_SERVERS")
+	}
 	dir := env("DATA_DIR", "data")
 	if os.MkdirAll(dir, 0700) != nil {
 		log.Fatal("Cannot create data directory")
@@ -82,7 +86,7 @@ func main() {
 		log.Fatal("Cannot obtain exclusive manager lock")
 	}
 	defer lock.Close()
-	db, err := store.Open(filepath.Join(dir, "manager.db"), time.Now, maxTTL)
+	db, err := store.Open(filepath.Join(dir, "manager.db"), time.Now, store.Limits{MaxTTL: maxTTL, MaxServers: maxServers})
 	if err != nil {
 		log.Fatal("Cannot initialize database")
 	}
