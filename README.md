@@ -15,8 +15,11 @@ MANAGER_IPV4=203.0.113.10
 VULTR_API_KEY_PATH=/etc/gravity-vpn/vultr_api_key
 EOF
 chmod 600 .env
-docker compose up -d --build
+docker login ghcr.io -u <github-user>   # token with read:packages
+docker compose pull && docker compose up -d
 ```
+
+CI publishes the image to `ghcr.io/nekogravitycat/gravity-vpn` (`:main`, version tags and `:sha-<commit>`). Run `docker compose up -d --build` to build from the checkout instead.
 
 The integrated release checklist, its external client checks and its findings are recorded in [docs/release-verification.md](docs/release-verification.md). Read [docs/deployment.md](docs/deployment.md) before exposing the manager. It covers Tunnel and Access setup with Protect with Access on `cloudflared`, checks that unauthenticated and direct requests fail, the network-only `compose.tunnel.yaml` variant, backup, restore and safe removal.
 

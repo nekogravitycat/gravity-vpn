@@ -51,10 +51,15 @@ VULTR_API_KEY_PATH=/etc/gravity-vpn/vultr_api_key
 # LOCAL_PORT=8080
 # MAX_TTL_SECONDS=0
 # WIREGUARD_PORT=51820
+# IMAGE=ghcr.io/nekogravitycat/gravity-vpn:main
 ```
 
+GitHub Actions publishes the image to `ghcr.io/nekogravitycat/gravity-vpn` after the tests pass: `:main` follows the main branch, a `v1.2.3` tag publishes `:1.2.3`, `:1.2` and `:latest`, and every build also gets `:sha-<commit>`. Pin `IMAGE` to a version or `sha-` tag for a production host. The repository is private, so the package is too: log the host in once with a personal access token (classic) that has only the `read:packages` scope.
+
 ```sh
-docker compose up -d --build
+docker login ghcr.io -u <github-user>     # paste the read:packages token
+docker compose pull
+docker compose up -d
 docker compose ps        # PORTS must show 127.0.0.1:8080->8080/tcp
 docker compose logs manager
 ```
@@ -146,7 +151,7 @@ Then sign in through the browser and confirm that the server list loads and that
 - **Stopping the manager pauses TTL cleanup, but Vultr keeps billing.** `docker compose stop`, `down`, a host shutdown or a crash loop all stop expiry and retries. The manager catches up on overdue cleanup when it starts again. Keep it running whenever servers exist.
 - Stopping or removing the container never destroys VPS instances. Destroy servers from the UI.
 - Run only one manager per volume. A second manager on a copy of the same data can destroy or replace servers the first one still tracks.
-- Upgrade with `git pull && docker compose up -d --build`. The volume carries over.
+- Upgrade with `git pull && docker compose pull && docker compose up -d`. To build from the checkout instead, run `docker compose up -d --build`. The volume carries over.
 - A finite TTL starts cleanup. It does not stop billing at that exact second, and the UI warns while cleanup is pending or has failed.
 
 ## Backup

@@ -1,7 +1,8 @@
 services:
   manager:
+    # CI publishes this image; `docker compose up -d --build` builds it locally instead.
+    image: ${IMAGE:-ghcr.io/nekogravitycat/gravity-vpn:main}
     build: .
-    image: gravity-vpn:local
     restart: unless-stopped
     # Lets an active OpenTofu run finish writing state after SIGTERM.
     stop_grace_period: 50s
