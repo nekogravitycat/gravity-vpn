@@ -87,7 +87,8 @@ func main() {
 		log.Fatal("Cannot initialize database")
 	}
 	defer db.Close()
-	service := server.Service{DataDir: dir, Store: db, Catalog: vultr.New(key)}
+	catalog := vultr.New(key)
+	service := server.Service{DataDir: dir, Store: db, Catalog: catalog}
 	srv := http.Server{
 		Addr:        env("LISTEN_ADDR", "127.0.0.1:8080"),
 		Handler:     api.New(service, origin, http.FileServerFS(web.Assets)),
@@ -104,6 +105,12 @@ func main() {
 		log.Fatal("Queue recovery failed")
 	}
 	log.Print("Starting Gravity VPN")
+	// Warm the catalog cache so the first Create server dialog opens quickly.
+	go func() {
+		if _, err := catalog.Regions(ctx); err != nil && ctx.Err() == nil {
+			log.Print("Catalog warm-up failed; it will load on first request")
+		}
+	}()
 	worker := server.Worker{Store: db, Infra: runner}
 	done := make(chan error, 3)
 	go func() { done <- worker.Run(ctx) }()

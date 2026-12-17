@@ -55,6 +55,7 @@ test("mobile and desktop cards, failed downloads, cleanup and confirmation", asy
   });
   await dashboard(page, sample);
   await expect(page.getByText(/Overdue. Charges/)).toBeVisible();
+  await expect(page.locator('meta[name="darkreader-lock"]')).toHaveCount(1);
   await page.screenshot({ path: info.outputPath("desktop.png") });
   await page.setViewportSize({ width: 375, height: 812 });
   await page.screenshot({
@@ -66,6 +67,11 @@ test("mobile and desktop cards, failed downloads, cleanup and confirmation", asy
   ).toBeLessThanOrEqual(375);
   await page.getByRole("button", { name: "Profile" }).click();
   await expect(page.getByText(/Profile unavailable/)).toBeVisible();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Close" })
+    .first()
+    .click();
   await page.getByRole("button", { name: "Destroy server" }).click();
   await page.getByText("Keep server").click();
   expect(deletes).toBe(0);
@@ -82,22 +88,39 @@ test("changing region clears plan and retries preserve the original deadline and
   page,
 }, info) => {
   const attempts: { key: string; body: any }[] = [];
-  await page.route("**/api/regions", (r) =>
-    r.fulfill({
+  let catalogs = 0;
+  await page.route("**/api/regions", (r) => {
+    catalogs++;
+    return r.fulfill({
       json: {
         regions: [
           { city: "Tokyo", country: "JP", id: "nrt" },
           { city: "Frankfurt", country: "DE", id: "fra" },
         ],
       },
-    }),
-  );
+    });
+  });
   await page.route("**/api/plans?*", (r) =>
     r.fulfill({
       json: {
         plans: r.request().url().includes("fra")
           ? []
-          : [{ id: "small", vcpu_count: 1, disk: 25, ram: 1024 }],
+          : [
+              {
+                id: "big",
+                vcpu_count: 2,
+                disk: 55,
+                ram: 2048,
+                monthly_cost: 12,
+              },
+              {
+                id: "small",
+                vcpu_count: 1,
+                disk: 25,
+                ram: 1024,
+                monthly_cost: 5,
+              },
+            ],
       },
     }),
   );
@@ -117,13 +140,20 @@ test("changing region clears plan and retries preserve the original deadline and
     .getByRole("button", { name: "Create server", exact: true })
     .click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Region").selectOption("nrt");
-  await dialog.getByLabel("Plan").selectOption("small");
-  await dialog.getByLabel("Region").selectOption("fra");
+  const pick = async (label: string, search: string, option: RegExp) => {
+    await dialog.getByLabel(label).fill(search);
+    await page.getByRole("option", { name: option }).click();
+  };
+  await pick("Region", "tok", /Tokyo/);
+  // The cheapest plan is preselected.
+  await expect(dialog.getByLabel("Plan")).toHaveValue(/^1 vCPU/);
+  await pick("Plan", "12", /2 vCPU/);
+  await expect(dialog.getByLabel("Plan")).toHaveValue(/^2 vCPU/);
+  await pick("Region", "DE", /Frankfurt/);
   await expect(dialog.getByText(/No plans available/)).toBeVisible();
   await expect(dialog.getByLabel("Plan")).toHaveValue("");
-  await dialog.getByLabel("Region").selectOption("nrt");
-  await dialog.getByLabel("Plan").selectOption("small");
+  await pick("Region", "nrt", /Tokyo/);
+  await expect(dialog.getByLabel("Plan")).toHaveValue(/^1 vCPU/);
   await dialog.getByText("3h", { exact: true }).click();
   await page.screenshot({ path: info.outputPath("dialog.png") });
   await dialog.getByRole("button", { name: "Create server" }).click();
@@ -132,6 +162,87 @@ test("changing region clears plan and retries preserve the original deadline and
   expect(attempts[0].key).toBeTruthy();
   expect(attempts[0].body.expires_at).toBeGreaterThanOrEqual(1800010900);
   expect(attempts[0]).toEqual(attempts[1]);
+  expect(attempts[0].body.plan).toBe("small");
+  await page
+    .getByRole("button", { name: "Create server", exact: true })
+    .click();
+  await expect(page.getByRole("dialog").getByLabel("Region")).toBeEnabled();
+  expect(catalogs).toBe(1);
+});
+test("profile dialog shows a QR code and downloads the file", async ({
+  page,
+}) => {
+  await page.route("**/api/servers/*/profile", (r) =>
+    r.fulfill({
+      headers: { "content-disposition": 'attachment; filename="x.conf"' },
+      body: "[Interface]\nPrivateKey = test\n",
+    }),
+  );
+  await dashboard(page, [base]);
+  await page.getByRole("button", { name: "Profile" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByAltText(/QR code/)).toBeVisible();
+  const file = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: /Download/ }).click();
+  expect((await file).suggestedFilename()).toBe("gravity-" + base.id + ".conf");
+});
+test("list view is remembered and compact on mobile", async ({
+  page,
+}, info) => {
+  await dashboard(page, sample);
+  await page.getByRole("button", { name: "List view" }).click();
+  await expect(page.getByRole("table")).toBeVisible();
+  await expect(page.getByRole("row")).toHaveCount(1 + 3 + 2);
+  await page.screenshot({ path: info.outputPath("list.png") });
+  await page.reload();
+  await expect(page.getByRole("table")).toBeVisible();
+  await page.setViewportSize({ width: 375, height: 812 });
+  await expect(page.getByRole("table")).toBeHidden();
+  await expect(page.locator(".compact li")).toHaveCount(3);
+  await expect(
+    page.locator(".compact-top").getByRole("button", { name: "Details" }),
+  ).toHaveCount(3);
+  await expect(
+    page.locator(".compact .actions").getByRole("button", { name: "Details" }),
+  ).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath("mobile-list.png") });
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(375);
+  await page.getByRole("button", { name: "Card view" }).click();
+  await expect(page.locator(".cards article")).toHaveCount(3);
+  await expect(
+    page.locator(".cardtop").getByRole("button", { name: "Details" }),
+  ).toHaveCount(3);
+  await expect(
+    page.locator(".cards .actions").getByRole("button", { name: "Details" }),
+  ).toHaveCount(0);
+});
+test("failed history merges the error into status and details hold the rest", async ({
+  page,
+}, info) => {
+  await dashboard(page, [
+    {
+      ...base,
+      status: "destroyed",
+      error: "Deployment failed",
+      progress: "Cleanup confirmed",
+    },
+  ]);
+  await page.getByRole("button", { name: /History/ }).click();
+  const card = page.locator("article");
+  await expect(card.getByText("Failed", { exact: true })).toBeVisible();
+  await expect(card.getByText("Deployment failed")).toHaveCount(0);
+  await expect(card.getByText(base.id)).toHaveCount(0);
+  await expect(card.locator(".actions")).toHaveCount(0);
+  await card.getByRole("button", { name: "Details" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByText("Deployment failed · Cleanup confirmed"),
+  ).toBeVisible();
+  await expect(dialog.getByText(base.id)).toBeVisible();
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: info.outputPath("details.png") });
 });
 test("permanent requires confirmation and an edit conflict refreshes immediately", async ({
   page,

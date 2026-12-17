@@ -23,6 +23,7 @@ export interface Plan {
   vcpu_count: number;
   ram: number;
   disk: number;
+  monthly_cost: number;
 }
 export type Duration = 1 | 3 | 6 | 24 | "Custom" | "Permanent";
 
@@ -83,6 +84,34 @@ export function downloadable(s: Server, now: number) {
   return s.status === "ready" && editable(s, now);
 }
 
+export function statusLabel(s: Server, now: number) {
+  if (s.status === "destroyed") return s.error ? "Failed" : "Destroyed";
+  if (s.cleanup_failed) return "Cleanup failed";
+  if (s.status === "destroying") return "Destroying";
+  if (expired(s, now)) return "Overdue";
+  return s.status[0]!.toUpperCase() + s.status.slice(1);
+}
+export function statusTone(s: Server, now: number) {
+  if (s.status === "ready" && !expired(s, now) && !s.cleanup_failed)
+    return "ok";
+  if (s.status === "provisioning" && !expired(s, now)) return "working";
+  if (
+    s.cleanup_failed ||
+    s.status === "error" ||
+    (s.status === "destroyed" && s.error) ||
+    (s.status !== "destroyed" && expired(s, now))
+  )
+    return "risk";
+  return "";
+}
+export function busyStatus(s: Server) {
+  return s.status === "provisioning" || s.status === "destroying";
+}
+/** The error and the latest progress as one line, e.g. "Deployment failed · Cleanup confirmed". */
+export function summary(s: Server) {
+  return [...new Set([s.error, s.progress].filter(Boolean))].join(" · ");
+}
+
 export class HTTPError extends Error {
   status: number;
   constructor(status: number) {
@@ -102,7 +131,29 @@ export async function request<T>(
   if (!res.ok) throw new HTTPError(res.status);
   return res.json();
 }
-export async function download(id: string) {
+// Catalog responses are reused for the page's lifetime, matching the server's cache.
+const CATALOG_TTL = 10 * 60 * 1000;
+const catalogCache = new Map<string, { at: number; value: Promise<unknown> }>();
+export function catalog<T>(path: string, fresh = false): Promise<T> {
+  const hit = catalogCache.get(path);
+  if (!fresh && hit && Date.now() - hit.at < CATALOG_TTL)
+    return hit.value as Promise<T>;
+  const value = request<T>(path);
+  catalogCache.set(path, { at: Date.now(), value });
+  value.catch(() => {
+    if (catalogCache.get(path)?.value === value) catalogCache.delete(path);
+  });
+  return value;
+}
+export function forgetCatalog() {
+  catalogCache.clear();
+}
+
+export function price(cost: number) {
+  return "$" + (Number.isInteger(cost) ? cost : cost.toFixed(2)) + "/mo";
+}
+
+export async function profile(id: string) {
   const res = await fetch("/api/servers/" + id + "/profile", {
     redirect: "error",
     cache: "no-store",
@@ -113,8 +164,13 @@ export async function download(id: string) {
     !res.headers.get("content-disposition")?.startsWith("attachment")
   )
     throw new HTTPError(res.status);
+  return res.text();
+}
+export function save(id: string, text: string) {
   const link = document.createElement("a");
-  link.href = URL.createObjectURL(await res.blob());
+  link.href = URL.createObjectURL(
+    new Blob([text], { type: "application/octet-stream" }),
+  );
   link.download = "gravity-" + id + ".conf";
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 30000);

@@ -11,11 +11,14 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import SearchSelect from "@/components/SearchSelect.vue";
 import {
+  catalog,
   deadline,
   editable,
   HTTPError,
   localTime,
+  price,
   request,
   stamp,
   type Duration,
@@ -44,7 +47,7 @@ const ambiguous = ref(false);
 let pending: { key: string; body: string } | undefined;
 let sequence = 0;
 
-async function load() {
+async function load(fresh = false) {
   const current = ++sequence;
   const id = region.value;
   plan.value = "";
@@ -54,19 +57,23 @@ async function load() {
   loading.value = id ? "plans" : "regions";
   try {
     if (!id) {
-      const result = await request<{ regions: Region[] }>("regions");
+      const result = await catalog<{ regions: Region[] }>("regions", fresh);
       if (current !== sequence) return;
-      regions.value = result.regions.sort((a, b) =>
+      regions.value = [...result.regions].sort((a, b) =>
         a.city.localeCompare(b.city),
       );
       if (!regions.value.length)
         catalogError.value = "No regions are available right now.";
     } else {
-      const result = await request<{ plans: Plan[] }>(
+      const result = await catalog<{ plans: Plan[] }>(
         "plans?region=" + encodeURIComponent(id),
+        fresh,
       );
       if (current !== sequence) return;
-      plans.value = result.plans;
+      plans.value = [...result.plans].sort(
+        (a, b) => a.monthly_cost - b.monthly_cost,
+      );
+      plan.value = plans.value[0]?.id ?? "";
       if (!plans.value.length)
         catalogError.value = "No plans available here. Try another region.";
     }
@@ -80,7 +87,28 @@ async function load() {
 onMounted(() => {
   if (!props.server) void load();
 });
-watch(region, load, { flush: "sync" });
+watch(region, () => load(), { flush: "sync" });
+const regionOptions = computed(() =>
+  regions.value.map((r) => ({
+    value: r.id,
+    label: r.city + ", " + r.country,
+    hint: r.id.toUpperCase(),
+  })),
+);
+const planOptions = computed(() =>
+  plans.value.map((p) => ({
+    value: p.id,
+    label:
+      p.vcpu_count +
+      " vCPU · " +
+      p.ram / 1024 +
+      " GB · " +
+      p.disk +
+      " GB · " +
+      price(p.monthly_cost),
+    hint: p.id,
+  })),
+);
 watch(duration, () => {
   confirmed.value = false;
   error.value = "";
@@ -140,7 +168,7 @@ async function submit() {
       error.value =
         "Check the expiry and plan availability. The server may limit the duration.";
       if (!props.server)
-        void load().then(() => {
+        void load(true).then(() => {
           error.value = "Check the expiry and select an available plan.";
         });
     } else {
@@ -181,50 +209,37 @@ async function submit() {
           <template v-if="!server">
             <div class="field">
               <label for="server-region">Region</label>
-              <select
+              <SearchSelect
                 id="server-region"
                 v-model="region"
-                required
+                :options="regionOptions"
                 :disabled="!regions.length"
-              >
-                <option disabled value="">
-                  {{
-                    loading === "regions"
-                      ? "Loading regions…"
-                      : "Select a region"
-                  }}
-                </option>
-                <option v-for="r in regions" :key="r.id" :value="r.id">
-                  {{ r.city }}, {{ r.country }} · {{ r.id.toUpperCase() }}
-                </option>
-              </select>
+                :placeholder="
+                  loading === 'regions'
+                    ? 'Loading regions…'
+                    : 'Search city, country or code'
+                "
+              />
             </div>
             <div class="field">
               <label for="server-plan">Plan</label>
-              <select
+              <SearchSelect
                 id="server-plan"
                 v-model="plan"
-                required
+                :options="planOptions"
                 :disabled="!plans.length"
-              >
-                <option disabled value="">
-                  {{
-                    loading === "plans"
-                      ? "Loading plans…"
-                      : region
-                        ? "Select a plan"
-                        : "Choose a region first"
-                  }}
-                </option>
-                <option v-for="p in plans" :key="p.id" :value="p.id">
-                  {{ p.id }} · {{ p.vcpu_count }} vCPU · {{ p.ram }} MB ·
-                  {{ p.disk }} GB
-                </option>
-              </select>
+                :placeholder="
+                  loading === 'plans'
+                    ? 'Loading plans…'
+                    : region
+                      ? 'Search plans'
+                      : 'Choose a region first'
+                "
+              />
             </div>
             <div v-if="catalogError" class="warning" role="alert">
               {{ catalogError }}
-              <button type="button" class="underline" @click="load">
+              <button type="button" class="underline" @click="load(true)">
                 Retry
               </button>
             </div>

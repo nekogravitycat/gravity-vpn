@@ -1,16 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import {
-  ArrowDownToLine,
   Check,
-  Clock3,
   Copy,
   History,
+  Info,
+  LayoutGrid,
+  List,
   LoaderCircle,
   Plus,
   RefreshCw,
   Server as ServerIcon,
-  Trash2,
   TriangleAlert,
   X,
 } from "@lucide/vue";
@@ -23,10 +23,14 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import ServerDialog from "./ServerDialog.vue";
+import ProfileDialog from "./ProfileDialog.vue";
+import ServerActions from "./ServerActions.vue";
+import StatusBadge from "./StatusBadge.vue";
+import DetailsDialog from "./DetailsDialog.vue";
+import { useLocalStorage, useMediaQuery } from "@vueuse/core";
 import {
-  download,
+  busyStatus,
   downloadable,
-  editable,
   expired,
   remaining,
   request,
@@ -47,8 +51,17 @@ const history = ref(false),
 const busy = ref(""),
   removing = ref(""),
   editing = ref(""),
-  creating = ref(false);
+  creating = ref(false),
+  showing = ref(""),
+  inspecting = ref("");
 const selected = computed(() => rows.value.find((s) => s.id === editing.value));
+// Hide the profile as soon as the server can no longer serve it.
+const shown = computed(() =>
+  rows.value.find((s) => s.id === showing.value && downloadable(s, now.value)),
+);
+const inspected = computed(() =>
+  rows.value.find((s) => s.id === inspecting.value),
+);
 const target = computed(() => rows.value.find((s) => s.id === removing.value));
 const active = computed(() =>
   rows.value.filter((s) => s.status !== "destroyed"),
@@ -58,7 +71,9 @@ const visible = computed(() =>
     ? rows.value.filter((s) => s.status === "destroyed")
     : active.value,
 );
-const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const wide = useMediaQuery("(min-width: 760px)");
+const layout = useLocalStorage<"cards" | "list">("gravity-vpn:view", "cards");
+const listed = computed(() => layout.value === "list");
 let clock = serverClock(0),
   tick: number,
   poll: number,
@@ -114,24 +129,17 @@ function saved(id: string) {
   close();
   void refresh(true);
 }
-async function perform(s: Server, action: "download" | "delete") {
+async function remove(s: Server) {
   if (busy.value) return;
   busy.value = s.id;
   issue.value = "";
   notice.value = "";
   try {
-    if (action === "download") {
-      if (!downloadable(s, clock())) throw Error();
-      await download(s.id);
-    } else {
-      await request("servers/" + s.id, { method: "DELETE" });
-      notice.value = "Cleanup requested · " + s.id;
-    }
+    await request("servers/" + s.id, { method: "DELETE" });
+    notice.value = "Cleanup requested · " + s.id;
   } catch {
     issue.value =
-      action === "download"
-        ? "Profile unavailable. Check the latest status and expiry."
-        : "Could not confirm cleanup. Check the server status and retry.";
+      "Could not confirm cleanup. Check the server status and retry.";
   } finally {
     busy.value = "";
     removing.value = "";
@@ -146,13 +154,6 @@ async function copy(s: Server) {
   } catch {
     issue.value = "Copy the public IP manually.";
   }
-}
-function status(s: Server) {
-  if (s.status === "destroyed") return "Destroyed";
-  if (s.cleanup_failed) return "Cleanup failed";
-  if (s.status === "destroying") return "Destroying";
-  if (expired(s, now.value)) return "Overdue";
-  return s.status[0]!.toUpperCase() + s.status.slice(1);
 }
 </script>
 <template>
@@ -209,7 +210,24 @@ function status(s: Server) {
       <button :aria-pressed="history" @click="history = true">
         <History />History <b>{{ rows.length - active.length }}</b>
       </button>
-      <span class="muted">{{ timezone }}</span>
+      <div class="views" role="group" aria-label="View">
+        <button
+          :aria-pressed="layout === 'cards'"
+          aria-label="Card view"
+          title="Card view"
+          @click="layout = 'cards'"
+        >
+          <LayoutGrid />
+        </button>
+        <button
+          :aria-pressed="layout === 'list'"
+          aria-label="List view"
+          title="List view"
+          @click="layout = 'list'"
+        >
+          <List />
+        </button>
+      </div>
     </nav>
     <div v-if="failed" role="alert" class="warning">
       Unable to refresh servers. Status may be outdated.
@@ -231,7 +249,137 @@ function status(s: Server) {
         <X class="size-4" />
       </button>
     </div>
-    <section v-if="visible.length" class="cards">
+    <ul v-if="visible.length && listed && !wide" class="compact">
+      <li v-for="s in visible" :key="s.id">
+        <div class="compact-top">
+          <div class="min-w-0">
+            <strong>{{ s.region.toUpperCase() }}</strong>
+            <span class="mono muted"> · {{ s.plan }}</span>
+          </div>
+          <StatusBadge :server="s" :now="now" />
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Details"
+            title="Details"
+            @click="inspecting = s.id"
+            ><Info
+          /></Button>
+        </div>
+        <p v-if="!history" class="time" :class="{ late: expired(s, now) }">
+          {{ remaining(s.expires_at, now) }}
+        </p>
+        <p v-else class="muted">
+          {{ s.expires_at === null ? "Permanent" : stamp(s.expires_at) }}
+        </p>
+        <p v-if="busyStatus(s)" class="muted progress">
+          <LoaderCircle class="animate-spin size-4" />{{ s.progress }}
+        </p>
+        <p
+          v-if="!history && (s.cleanup_risk || expired(s, now))"
+          class="warning"
+        >
+          <TriangleAlert class="size-4 inline" />
+          {{ expired(s, now) ? "Overdue. " : "" }}Charges may continue until
+          cleanup is confirmed.
+        </p>
+        <ServerActions
+          v-if="!history && (s.status !== 'destroying' || s.cleanup_failed)"
+          :server="s"
+          :now="now"
+          :online="online"
+          :busy="!!busy"
+          hide-details
+          @profile="showing = s.id"
+          @edit="editing = s.id"
+          @remove="removing = s.id"
+          @retry="remove(s)"
+        />
+      </li>
+    </ul>
+    <div v-else-if="visible.length && listed" class="list">
+      <table>
+        <thead>
+          <tr>
+            <th>Server</th>
+            <th>Status</th>
+            <th>Public IP</th>
+            <th>Created</th>
+            <th>Expiry</th>
+            <th v-if="!history">Remaining</th>
+            <th><span class="sr-only">Actions</span></th>
+          </tr>
+        </thead>
+        <tbody v-for="s in visible" :key="s.id">
+          <tr>
+            <td>
+              <strong>{{ s.region.toUpperCase() }}</strong>
+              <span class="mono muted block">{{ s.plan }}</span>
+              <span class="mono muted id block">{{ s.id }}</span>
+            </td>
+            <td>
+              <StatusBadge :server="s" :now="now" />
+            </td>
+            <td>
+              <span class="mono">{{ s.public_ip || "Pending" }}</span>
+              <Button
+                v-if="s.public_ip"
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Copy public IP"
+                @click="copy(s)"
+                ><Check v-if="copied === s.id" /><Copy v-else
+              /></Button>
+            </td>
+            <td>{{ stamp(s.created_at) }}</td>
+            <td>
+              {{ s.expires_at === null ? "Permanent" : stamp(s.expires_at) }}
+            </td>
+            <td v-if="!history" class="time" :class="{ late: expired(s, now) }">
+              {{ remaining(s.expires_at, now) }}
+            </td>
+            <td>
+              <ServerActions
+                :server="s"
+                :now="now"
+                :online="online"
+                :busy="!!busy"
+                :history="history"
+                @profile="showing = s.id"
+                @edit="editing = s.id"
+                @remove="removing = s.id"
+                @retry="remove(s)"
+                @details="inspecting = s.id"
+              />
+            </td>
+          </tr>
+          <tr
+            v-if="
+              busyStatus(s) || (!history && (s.cleanup_risk || expired(s, now)))
+            "
+            class="detail"
+          >
+            <td :colspan="history ? 6 : 7">
+              <p v-if="busyStatus(s)" class="muted progress">
+                <LoaderCircle class="animate-spin size-4" />{{ s.progress }}
+              </p>
+              <p
+                v-if="!history && (s.cleanup_risk || expired(s, now))"
+                class="warning"
+              >
+                <TriangleAlert class="size-4 inline" />
+                {{ expired(s, now) ? "Overdue. " : "" }}Charges may continue
+                until cleanup is confirmed.
+                <span v-if="s.retry_at"
+                  >Next retry {{ stamp(s.retry_at) }}.</span
+                >
+              </p>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <section v-else-if="visible.length" class="cards">
       <article v-for="s in visible" :key="s.id">
         <div class="cardtop">
           <div class="server-icon"><ServerIcon /></div>
@@ -239,15 +387,15 @@ function status(s: Server) {
             <h2>{{ s.region.toUpperCase() }}</h2>
             <p class="mono muted">{{ s.plan }}</p>
           </div>
-          <span
-            class="badge"
-            :class="{
-              ok: status(s) === 'Ready',
-              risk: s.cleanup_failed || (!history && expired(s, now)),
-              working: s.status === 'provisioning',
-            }"
-            ><i />{{ status(s) }}</span
-          >
+          <StatusBadge :server="s" :now="now" />
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Details"
+            title="Details"
+            @click="inspecting = s.id"
+            ><Info
+          /></Button>
         </div>
         <div class="ip">
           Public IP <strong>{{ s.public_ip || "Pending" }}</strong>
@@ -262,10 +410,6 @@ function status(s: Server) {
         </div>
         <dl>
           <div>
-            <dt>Created</dt>
-            <dd>{{ stamp(s.created_at) }}</dd>
-          </div>
-          <div>
             <dt>Expiry</dt>
             <dd>
               {{ s.expires_at === null ? "Permanent" : stamp(s.expires_at) }}
@@ -277,18 +421,10 @@ function status(s: Server) {
               {{ remaining(s.expires_at, now) }}
             </dd>
           </div>
-          <div>
-            <dt>Server ID</dt>
-            <dd class="mono id">{{ s.id }}</dd>
-          </div>
         </dl>
-        <p class="muted progress">
-          <LoaderCircle
-            v-if="['provisioning', 'destroying'].includes(s.status)"
-            class="animate-spin size-4"
-          />{{ s.progress }}
+        <p v-if="busyStatus(s)" class="muted progress">
+          <LoaderCircle class="animate-spin size-4" />{{ s.progress }}
         </p>
-        <p v-if="s.error" class="error">{{ s.error }}</p>
         <p
           v-if="!history && (s.cleanup_risk || expired(s, now))"
           class="warning"
@@ -298,48 +434,18 @@ function status(s: Server) {
           cleanup is confirmed.
           <span v-if="s.retry_at">Next retry {{ stamp(s.retry_at) }}.</span>
         </p>
-        <div class="actions" v-if="!history">
-          <Button
-            v-if="s.status === 'ready'"
-            variant="outline"
-            :disabled="!online || !!busy || !downloadable(s, now)"
-            @click="perform(s, 'download')"
-            ><ArrowDownToLine />Profile</Button
-          >
-          <Button
-            v-if="editable(s, now)"
-            variant="ghost"
-            :disabled="!online || !!busy"
-            @click="editing = s.id"
-            ><Clock3 />Edit expiry</Button
-          >
-          <Button
-            v-if="s.cleanup_failed"
-            variant="destructive"
-            :disabled="!!busy || !online"
-            @click="perform(s, 'delete')"
-            ><RefreshCw />Retry cleanup</Button
-          >
-          <Button
-            v-else-if="s.status !== 'destroying'"
-            class="ml-auto danger"
-            variant="ghost"
-            size="icon"
-            :disabled="!online || !!busy"
-            :aria-label="
-              s.status === 'provisioning'
-                ? 'Cancel deployment'
-                : 'Destroy server'
-            "
-            :title="
-              s.status === 'provisioning'
-                ? 'Cancel deployment'
-                : 'Destroy server'
-            "
-            @click="removing = s.id"
-            ><Trash2
-          /></Button>
-        </div>
+        <ServerActions
+          v-if="!history && (s.status !== 'destroying' || s.cleanup_failed)"
+          hide-details
+          :server="s"
+          :now="now"
+          :online="online"
+          :busy="!!busy"
+          @profile="showing = s.id"
+          @edit="editing = s.id"
+          @remove="removing = s.id"
+          @retry="remove(s)"
+        />
       </article>
     </section>
     <section v-else-if="!failed" class="empty">
@@ -404,6 +510,18 @@ function status(s: Server) {
     @saved="saved"
     @refresh="refresh(true)"
   />
+  <DetailsDialog
+    v-if="inspected"
+    :server="inspected"
+    :now="now"
+    @close="inspecting = ''"
+  />
+  <ProfileDialog
+    v-if="shown"
+    :key="shown.id"
+    :server="shown"
+    @close="showing = ''"
+  />
   <Dialog
     v-if="target"
     open
@@ -431,7 +549,7 @@ function status(s: Server) {
         <Button
           variant="destructive"
           :disabled="!!busy || !online || target.status === 'destroyed'"
-          @click="perform(target, 'delete')"
+          @click="remove(target)"
           >{{
             target.status === "provisioning"
               ? "Cancel deployment"

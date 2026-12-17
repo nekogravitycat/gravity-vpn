@@ -1,6 +1,7 @@
 package vultr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,7 @@ type Plan struct {
 	CPU       int      `json:"vcpu_count"`
 	RAM       int      `json:"ram"`
 	Disk      int      `json:"disk"`
+	Cost      float64  `json:"monthly_cost"`
 }
 
 type image struct {
@@ -41,20 +43,72 @@ type image struct {
 	ID                 int
 }
 
+// TTL is how long successful provider catalog responses are reused.
+const TTL = 10 * time.Minute
+
+type entry struct {
+	done  chan struct{}
+	at    time.Time
+	value any
+	err   error
+}
+
 type Catalog struct {
 	base, key string
 	client    *http.Client
 	slots     chan struct{}
+	now       func() time.Time
+	mu        sync.Mutex
+	cache     map[string]*entry
 }
 
 func New(key string) *Catalog {
-	return &Catalog{"https://api.vultr.com/v2", key, &http.Client{
+	return &Catalog{base: "https://api.vultr.com/v2", key: key, client: &http.Client{
 		Timeout:       10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, make(chan struct{}, 4)}
+	}, slots: make(chan struct{}, 4), now: time.Now, cache: map[string]*entry{}}
 }
 
+// pages returns a cached copy of a listing, sharing one provider request
+// between concurrent callers. Failures are never cached.
 func pages[T any](ctx context.Context, c *Catalog, path, field string) ([]T, error) {
+	c.mu.Lock()
+	e := c.cache[path]
+	if e == nil || (e.done == nil && c.now().Sub(e.at) >= TTL) {
+		e = &entry{done: make(chan struct{})}
+		c.cache[path] = e
+		go func() {
+			// A caller that leaves must not fail the others waiting on this request.
+			value, err := fetchPages[T](context.WithoutCancel(ctx), c, path, field)
+			c.mu.Lock()
+			e.value, e.err, e.at = value, err, c.now()
+			done := e.done
+			e.done = nil
+			if err != nil && c.cache[path] == e {
+				delete(c.cache, path)
+			}
+			c.mu.Unlock()
+			close(done)
+		}()
+	}
+	done := e.done
+	c.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return nil, ErrUnavailable
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e.err != nil {
+		return nil, e.err
+	}
+	return slices.Clone(e.value.([]T)), nil
+}
+
+func fetchPages[T any](ctx context.Context, c *Catalog, path, field string) ([]T, error) {
 	out := []T{}
 	cursor := ""
 	seen := map[string]bool{}
@@ -148,6 +202,7 @@ func (c *Catalog) available(ctx context.Context, r Region, plans []Plan) ([]Plan
 	if len(out) == 0 {
 		return out, nil
 	}
+	slices.SortStableFunc(out, func(a, b Plan) int { return cmp.Compare(a.Cost, b.Cost) })
 	ids, err := pages[string](ctx, c, "/regions/"+r.ID+"/availability", "available_plans")
 	if err != nil {
 		return nil, err
