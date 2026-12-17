@@ -1,0 +1,26 @@
+services:
+  manager:
+    build: .
+    image: gravity-vpn:local
+    restart: unless-stopped
+    # Lets an active OpenTofu run finish writing state after SIGTERM.
+    stop_grace_period: 50s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Set the exact external origin}
+      MANAGER_IPV4: ${MANAGER_IPV4:?Set the management IPv4 address}
+      VULTR_API_KEY_FILE: /run/secrets/vultr_api_key
+      MAX_TTL_SECONDS: ${MAX_TTL_SECONDS:-0}
+      WIREGUARD_PORT: ${WIREGUARD_PORT:-51820}
+    secrets: [vultr_api_key]
+    # Loopback only. A host cloudflared connects to this port.
+    ports:
+      - "127.0.0.1:${LOCAL_PORT:-8080}:8080"
+    volumes:
+      - manager-data:/data
+secrets:
+  vultr_api_key:
+    file: ${VULTR_API_KEY_PATH:?Set the host path of the Vultr API key file}
+volumes:
+  manager-data:

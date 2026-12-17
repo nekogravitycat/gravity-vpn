@@ -4,6 +4,22 @@ Gravity VPN is a single-administrator Go service for on-demand WireGuard servers
 
 **POST requests can now incur real charges.** A 202 response means an operation is queued. Stopping the manager stops automatic cleanup while VPS billing continues. Keep the service running and preserve the entire data directory until removal is confirmed.
 
+## Deploy with Docker Compose
+
+The recommended deployment is one container behind Cloudflare Tunnel and Cloudflare Access. The Vultr key is mounted as a Compose secret file, and the port is published on loopback only. Data lives in the `manager-data` volume.
+
+```sh
+cat > .env <<'EOF'
+PUBLIC_ORIGIN=https://vpn.example.com
+MANAGER_IPV4=203.0.113.10
+VULTR_API_KEY_PATH=/etc/gravity-vpn/vultr_api_key
+EOF
+chmod 600 .env
+docker compose up -d --build
+```
+
+Read [docs/deployment.md](docs/deployment.md) before exposing the manager. It covers Tunnel and Access setup with Protect with Access on `cloudflared`, checks that unauthenticated and direct requests fail, the network-only `compose.tunnel.yaml` variant, backup, restore and safe removal.
+
 ## Run locally
 
 Install OpenTofu on PATH and use the Go toolchain specified in `go.mod`. Supply exactly one of `VULTR_API_KEY_FILE` (a path to a protected file outside the repository) and `VULTR_API_KEY` (injected through the environment).
@@ -14,7 +30,16 @@ export MANAGER_IPV4=192.0.2.1  # Replace with your actual public egress IPv4 add
 go run ./cmd/server
 ```
 
-Open [the local status page](http://127.0.0.1:8080/). Run only one manager process per database.
+Open [the dashboard](http://127.0.0.1:8080/). Run only one manager process per database.
+
+A plain `go run` or `go build` embeds a small fallback page. To embed the Vue dashboard, build the frontend with pnpm and add the `frontend` build tag:
+
+```sh
+(cd web && pnpm install --frozen-lockfile && pnpm build)
+go run -tags frontend ./cmd/server
+```
+
+For UI development, run the manager on port 8080 and `pnpm dev` in `web/`. Vite proxies `/api` to the manager. Set `PUBLIC_ORIGIN` to the Vite origin (for example `http://localhost:5173`) so that mutations pass the Origin check.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -130,6 +155,14 @@ go mod verify
 LIVE_CATALOG=1 go test -count=1 -v ./internal/vultr -run TestLiveCatalog
 ```
 
+Frontend checks run in `web/`:
+
+```sh
+pnpm build            # vue-tsc type check and production bundle
+pnpm test             # deadline, clock skew and eligibility unit tests
+pnpm test:e2e         # Playwright against mocked API responses
+```
+
 The default suite uses local fixtures and temporary databases. The optional smoke test uses public GET requests without a key. It does not verify account eligibility or deploy resources.
 
 ## Provisioning and cleanup
@@ -174,3 +207,19 @@ LIVE_DATA_DIR="$PWD/data/live" LIVE_LIFECYCLE=one-tokyo-instance \
 ```
 
 The live run on 2026-12-17 passed in 168 seconds. The manager confirmed that the instance and firewall group were absent and removed the per-server workspace. This test uses a separate SQLite database under the selected directory. Local fixtures cover interruption during apply, SSH and destroy, ownership conflicts, backoff, manual retries and races with deadline changes.
+
+### Optional billable UI test
+
+This Playwright test drives the dashboard against a running manager, normally the Compose stack. It creates one Tokyo vc2-1c-1gb server for one hour through the create dialog and waits for Ready. It downloads the profile, recreates the container with `docker compose up -d --force-recreate` and checks that the record and profile survived. It then extends the expiry to three hours, destroys the server through the confirmation dialog and waits for Destroyed. If an assertion fails, a cleanup hook requests deletion. Use a dedicated Compose project so the test cannot touch a production volume, and export the same Compose variables in the shell that runs it.
+
+```sh
+export COMPOSE_PROJECT_NAME=gravity-vpn-live LOCAL_PORT=18658 \
+  PUBLIC_ORIGIN=http://127.0.0.1:18658 MANAGER_IPV4=203.0.113.10 \
+  VULTR_API_KEY_PATH=/path/to/vultr.key
+docker compose up -d --build --wait
+(cd web && LIVE_UI=one-tokyo-instance LIVE_UI_ORIGIN=$PUBLIC_ORIGIN \
+  pnpm exec playwright test -c playwright.live.config.ts)
+docker compose down -v   # only after Vultr shows no gravity-* resources
+```
+
+The live run on 2026-12-17 passed in 2.8 minutes with Docker 29.10.1 and Compose 5.8.1. The Vultr API then listed no instances or firewall groups, and the server workspace had been removed. Separate local checks confirmed the following. The container runs as uid 10001 with all capabilities dropped. The key is read only from the secret file and does not appear in the container environment. The port is bound to loopback and is unreachable from the LAN address. A POST without Origin returns 403. Data survives `down` followed by `up --force-recreate`, and the restart policy restarts the manager after SIGTERM. Cloudflare Tunnel and Access were not exercised. Use the checks in [docs/deployment.md](docs/deployment.md#6-verify-protection) after setting them up.

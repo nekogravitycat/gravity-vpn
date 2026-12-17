@@ -1,6 +1,13 @@
+//go:build !frontend
+
 package web
 
-import "embed"
+import (
+	"embed"
+	"io/fs"
+)
 
-//go:embed index.html
-var Assets embed.FS
+//go:embed fallback
+var fallback embed.FS
+
+var Assets, _ = fs.Sub(fallback, "fallback")

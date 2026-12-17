@@ -1,0 +1,10 @@
+services:
+  manager:
+    ports: !reset []
+    networks:
+      tunnel:
+        aliases: [gravity-vpn]
+networks:
+  tunnel:
+    external: true
+    name: ${TUNNEL_NETWORK:?Set the private cloudflared Docker network}

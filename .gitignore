@@ -24,3 +24,5 @@ crash*.log
 node_modules/
 dist/
 .DS_Store
+web/test-results/
+web/playwright-report/
